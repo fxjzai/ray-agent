@@ -54,7 +54,7 @@ function bodyLines({ theme, approval, width, expanded }) {
 }
 
 // 卡片行数上限：默认参数全展开，超长内容截断并明确提示，不静默省略。
-export function approvalCardLines({ theme, approval, width, expanded = false, maxRows = 24 }) {
+export function approvalCardLines({ theme, approval, width, expanded = false, maxRows = 24, pendingCount = 0 }) {
     const lines = [];
     const label = `${theme.warning("审批")} ${theme.bold(theme.text(approval.approvalId))} ${theme.muted("·")} ${theme.info(approval.name)}`;
     const header = `${label} ${theme.dim(RULE.repeat(Math.max(0, width - visibleWidth(`${approval.approvalId} 审批 · ${approval.name}`) - 6)))}`;
@@ -62,7 +62,7 @@ export function approvalCardLines({ theme, approval, width, expanded = false, ma
 
     // 卡片行数预算：表头 1 行 + 正文 + 底线 + 收尾横线，总行数不超过 maxRows。
     const compact = width < 56;
-    const footerRows = compact ? 2 : 1;
+    const footerRows = compact ? 3 : 1;
     const body = bodyLines({ theme, approval, width, expanded });
     const room = Math.max(1, maxRows - 2 - footerRows);
     const bodyWidth = Math.max(1, width - 4);
@@ -74,16 +74,20 @@ export function approvalCardLines({ theme, approval, width, expanded = false, ma
         lines.push(fit(`${theme.dim(BAR)} ${truncateToWidth(line, bodyWidth, "…")}`, width));
     }
 
-    // 审批底线：票号 + 显式 y/n，永远出现在最后几行。
-    // 20 列这种极窄屏一行放不下两个命令，就分两行；宁可多占一行也不隐藏票号。
+    // 审批底线：票号仍然是最可靠的无歧义表达，但不再逼人每次敲一长串。
+    // 20 列这种极窄屏一行放不下快捷提示，就分行；宁可多占一行也不隐藏票号。
     const approve = theme.bold(`/approve ${approval.approvalId} y`);
     const reject = theme.bold(`/approve ${approval.approvalId} n`);
+    const quick = `${theme.bold(theme.success("y"))} 批准 ${theme.muted("·")} ${theme.bold(theme.danger("n"))} 拒绝`;
+    // 队列多于一张时给出批量拒绝的提示；单张时不必占地方。
+    const batch = pendingCount > 1 ? `${theme.muted("·")} ${theme.bold(theme.danger("n!"))} 全部拒绝` : "";
     const hint = expanded ? "Ctrl+O 收起" : "Ctrl+O JSON";
     if (compact) {
+        lines.push(fit(`${theme.dim(BAR)} ${quick}${batch}`, width));
         lines.push(fit(`${theme.dim(BAR)} ${approve}`, width));
-        lines.push(fit(`${theme.dim(BAR)} ${reject}`, width));
+        lines.push(fit(`${theme.dim(BAR)} ${reject}  ${hint}`, width));
     } else {
-        lines.push(fit(`${theme.dim(BAR)} ${approve} ${theme.muted("批准")} ${theme.muted("·")} ${reject} ${theme.muted("拒绝")}  ${theme.dim(hint)}`, width));
+        lines.push(fit(`${theme.dim(BAR)} ${quick}${batch} ${theme.muted("（或")} ${approve} ${theme.muted("/")} ${reject}${theme.muted("）")}  ${theme.dim(hint)}`, width));
     }
     lines.push(theme.dim(RULE.repeat(Math.max(0, width))));
     return lines;

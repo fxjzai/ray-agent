@@ -1,0 +1,21 @@
+{"type":"scenario_start","scenario":"fixture","provider":"fixture","inputSource":"scripted","timestamp":"2026-12-04T17:24:18.576Z","model":"deepseek-v4-flash"}
+{"type":"verification","scenario":"offline-rules","prefixStable":"5a7a10041ec2","prefixChanged":"fe62a65cdf3c","inputItems":4,"localFields":0,"cacheBothShapes":[1024,896],"missingIsNull":null}
+{"type":"agent_start","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":0,"sequence":1}
+{"kind":"prompt","content":"只读 src/math.js，用一句话说明问题。","type":"message","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":0,"sequence":2}
+{"type":"turn_start","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":1,"sequence":3}
+{"type":"message_start","messageId":"8d9adf07-1bc2-4327-a040-642fca012130:1:0","role":"assistant","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":1,"sequence":4}
+{"type":"text_delta","messageId":"8d9adf07-1bc2-4327-a040-642fca012130:1:0","partIndex":0,"delta":"我读了 src/math.js：函数名说加法，实现却在减。","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":1,"sequence":5}
+{"type":"message_end","messageId":"8d9adf07-1bc2-4327-a040-642fca012130:1:0","status":"completed","text":"我读了 src/math.js：函数名说加法，实现却在减。","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":1,"sequence":6}
+{"usage":{"inputTokens":1186,"outputTokens":199,"totalTokens":1385,"cachedTokens":1024,"raw":{"input_tokens":1186,"output_tokens":199,"total_tokens":1385,"input_tokens_details_cached_tokens":1024,"prompt_cache_hit_tokens":null,"prompt_cache_miss_tokens":null}},"totals":{"turns":1,"inputTokens":1186,"outputTokens":199,"totalTokens":1385,"cachedTokens":1024,"missing":{"inputTokens":0,"outputTokens":0,"totalTokens":0,"cachedTokens":0}},"prefixKey":"272ee72b57ce","prefixChanged":false,"type":"usage","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":1,"sequence":7}
+{"turn":1,"status":"completed","type":"turn_end","runId":"8d9adf07-1bc2-4327-a040-642fca012130","sequence":8}
+{"status":"completed","turns":1,"discarded":{"steering":0,"followUps":0},"type":"agent_end","runId":"8d9adf07-1bc2-4327-a040-642fca012130","turn":1,"sequence":9}
+{"type":"agent_start","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":0,"sequence":1}
+{"kind":"prompt","content":"再补一句缓存命中的观察。","type":"message","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":0,"sequence":2}
+{"type":"turn_start","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":1,"sequence":3}
+{"type":"message_start","messageId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f:1:0","role":"assistant","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":1,"sequence":4}
+{"type":"text_delta","messageId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f:1:0","partIndex":0,"delta":"再补充一次：缓存应该在同一前缀下稳定命中。","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":1,"sequence":5}
+{"type":"message_end","messageId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f:1:0","status":"completed","text":"再补充一次：缓存应该在同一前缀下稳定命中。","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":1,"sequence":6}
+{"usage":{"inputTokens":1360,"outputTokens":120,"totalTokens":1480,"cachedTokens":0,"raw":{"input_tokens":1360,"output_tokens":120,"total_tokens":1480,"input_tokens_details_cached_tokens":null,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":1360}},"totals":{"turns":1,"inputTokens":1360,"outputTokens":120,"totalTokens":1480,"cachedTokens":0,"missing":{"inputTokens":0,"outputTokens":0,"totalTokens":0,"cachedTokens":0}},"prefixKey":"272ee72b57ce","prefixChanged":false,"type":"usage","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":1,"sequence":7}
+{"turn":1,"status":"completed","type":"turn_end","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","sequence":8}
+{"status":"completed","turns":1,"discarded":{"steering":0,"followUps":0},"type":"agent_end","runId":"ea99a7ca-d361-4b31-8a37-cc9feaeb032f","turn":1,"sequence":9}
+{"type":"verification","scenario":"offline-stream","turns":2,"prefixKey":"272ee72b57ce","cache":[1024,0],"filesystemTouched":false}

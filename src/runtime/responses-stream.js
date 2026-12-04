@@ -37,6 +37,7 @@ export async function consumeResponsesStream(stream, { input, signal, onEvent = 
                 emit({ type: "text_delta", messageId: entry.messageId, partIndex: event.content_index, delta: event.delta });
             } else if (event.type === "response.completed") {
                 // final response 是权威结果；不依赖不完整 JSON 拼接，也不二次追加全文。
+                // usage 就在这里：response.completed.response.usage，由 parseResponsesOutput 原样带回。
                 const result = parseResponsesOutput(event.response, input);
                 signal?.throwIfAborted();
                 for (const [index] of messages) {

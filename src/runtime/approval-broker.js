@@ -36,5 +36,8 @@ export function createApprovalBroker({ onEvent = () => {} } = {}) {
             for (const entry of [...pending.values()]) entry.finish("invalidated", reason);
         },
         get size() { return pending.size; },
+        // 只读队列顺序：快捷 y/n 映射队首、批量拒绝按此顺序逐张展开。
+        // 返回顺序即请求先后；不代表任何授权，仍必须逐张显式 resolve。
+        get pendingIds() { return [...pending.keys()]; },
     };
 }

@@ -1,6 +1,6 @@
 // 纯状态投影：同一份事件可测试、导出，或由任意界面消费。
 // 老的 string status / entries / approvals / queued 字段保持不变，
-// 新字段（phase、characters、kind=tool 的条目）只增不改，避免破坏既有消费者。
+// 新字段（phase、characters、usage、totals、kind=tool 的条目）只增不改，避免破坏既有消费者。
 // 这里不读时钟：同一组事件必须投影出完全相同的结果，计时交给界面层。
 export function createViewState() {
     const entries = [];
@@ -12,12 +12,17 @@ export function createViewState() {
     let queued = 0;
     let cancelling = false;
     let characters = 0;
+    let usage = null;
+    let totals = null;
+    let prefixKey = null;
+    let prefixChanged = false;
     let outcome;
     function update(event) {
         switch (event.type) {
             case "agent_start":
                 status = "正在运行"; queued = 0; cancelling = false; phase = "waiting";
-                characters = 0; outcome = undefined;
+                characters = 0; outcome = undefined; usage = null; totals = null;
+                prefixKey = null; prefixChanged = false;
                 // 新任务另起一条记录：历史、消息索引与工具状态都从零开始。
                 entries.length = 0; messages.clear(); approvals.clear(); tools.clear(); break;
             case "turn_start": status = "等待模型"; phase = "waiting"; break;
@@ -44,6 +49,12 @@ export function createViewState() {
                 status = "正在运行"; phase = "waiting"; break;
             }
             case "answer": entries.push({ kind: "assistant", text: event.text, status: "completed" }); break;
+            case "usage":
+                usage = event.usage ?? null;
+                totals = event.totals ?? null;
+                prefixKey = event.prefixKey ?? null;
+                prefixChanged = Boolean(event.prefixChanged);
+                break;
             case "approval_requested": approvals.set(event.approvalId, event); status = "等待审批"; phase = "approval"; break;
             case "approval_resolved":
                 approvals.delete(event.approvalId);
@@ -80,6 +91,8 @@ export function createViewState() {
     return {
         update,
         notice(text) { entries.push({ kind: "notice", text }); },
+        // 多行报告（/context、/usage）：标题一行 + 正文若干行，随条目流一起滚动。
+        report(title, lines) { entries.push({ kind: "panel", title, lines: [...lines] }); },
         snapshot() {
             return structuredClone({
                 entries,
@@ -88,6 +101,10 @@ export function createViewState() {
                 queued,
                 phase: cancelling ? "cancelling" : phase,
                 characters,
+                usage,
+                totals,
+                prefixKey,
+                prefixChanged,
                 outcome,
             });
         },

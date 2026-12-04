@@ -11,6 +11,7 @@ import { shortcutHint, welcomeLines } from "./logo.js";
 import { SPINNER_FRAMES, statusLine } from "./status-line.js";
 import { toolSummaryLine } from "./tool-summary.js";
 import { approvalCardLines } from "./approval-card.js";
+import { toggleSendMode } from "./terminal-command.js";
 
 const SPINNER_INTERVAL_MS = 120;
 const GUTTER = 2;
@@ -76,6 +77,8 @@ export class EntryView {
         this.name = entry.name;
         this.args = entry.args;
         this.text = entry.text;
+        this.title = entry.title;
+        this.lines = entry.lines;
         this.status = entry.status;
         this.result = entry.result;
         this.durationMs = entry.durationMs;
@@ -88,8 +91,11 @@ export class EntryView {
         return `${entry.kind}|${entry.status ?? ""}|${entry.text ?? ""}|${entry.name ?? ""}`;
     }
     update(entry) {
-        if (entry.text !== this.text || entry.status !== this.status || entry.result !== this.result || entry.durationMs !== this.durationMs) {
+        if (entry.text !== this.text || entry.status !== this.status || entry.result !== this.result || entry.durationMs !== this.durationMs
+            || entry.title !== this.title || entry.lines !== this.lines) {
             this.text = entry.text;
+            this.title = entry.title;
+            this.lines = entry.lines;
             this.status = entry.status;
             this.result = entry.result;
             this.durationMs = entry.durationMs;
@@ -113,6 +119,12 @@ export class EntryView {
                 type: this.status === "skipped" ? "tool_skipped" : "tool_end",
             }, width - GUTTER), GUTTER, 0);
         }
+        // /context、/usage 这类透视报告：标题一行 + 逐行正文，按当前宽度截断。
+        if (this.kind === "panel") {
+            const title = `${theme.bold(theme.accent(this.title ?? "报告"))}`;
+            const body = (this.lines ?? []).map((line) => theme.dim(truncateToWidth(`  ${line}`, width - GUTTER, "…")));
+            return new Text([title, ...body].join("\n"), GUTTER, 0);
+        }
         return new Text(theme.dim(`· ${this.text}`), GUTTER, 0);
     }
     render(width) {
@@ -122,7 +134,7 @@ export class EntryView {
 }
 
 export function createTerminalView({
-    onLine, onInterrupt, terminal = new ProcessTerminal(),
+    onLine, onInterrupt, onTab, terminal = new ProcessTerminal(),
     model = process.env.MODEL_NAME || "deepseek-v4-flash",
     workspace = process.cwd(),
     env = process.env,
@@ -140,7 +152,7 @@ export function createTerminalView({
         const pending = snapshot.approvals;
         if (!pending.length) return "";
         return pending.map((approval) => approvalCardLines({
-            theme: resolvedTheme, approval, width, expanded: expandedApproval === approval.approvalId,
+            theme: resolvedTheme, approval, width, expanded: expandedApproval === approval.approvalId, pendingCount: pending.length,
         }).join("\n")).join("\n\n");
     });
     const status = new Block((width) => {
@@ -162,13 +174,21 @@ export function createTerminalView({
         return lines.join("\n");
     });
     const promptMark = (resolvedTheme.signal ?? resolvedTheme.accent)("› ");
-    const input = new Input({ prompt: promptMark, placeholder: "任务，或 /steer /follow /approve /cancel /exit", placeholderStyle: resolvedTheme.muted });
+    // 提示符随「排队 / 插话」模式变化；空闲时保持简洁的 ›。
+    const idleMark = promptMark;
+    const modeMark = (mode) => `${promptMark}${(resolvedTheme.signal ?? resolvedTheme.accent)(mode === "steer" ? "[插话 ⇥切排队] " : "[排队 ⇥切插话] ")}`;
+    const hintFor = (mode, pending, running) => pending
+        ? "y 批准 · n 拒绝 · n! 全部拒绝 · Ctrl+O JSON"
+        : running ? `无斜杠发送：${mode === "steer" ? "插话" : "排队"}中 · Tab 切换` : "任务，或 /steer /follow /approve /context /usage /cancel /exit";
+    const input = new Input({ prompt: promptMark, placeholder: hintFor("follow_up", 0, false), placeholderStyle: resolvedTheme.muted });
     const entries = [];
     let frame = 0;
     let timer = null;
     let expandedApproval = null;
     let startedAt = null;
     let endedAt = null;
+    let sendMode = "follow_up";
+    let lastPlaceholder = null;
 
     tui.addChild(welcome);
     tui.addChild(transcript);
@@ -179,8 +199,28 @@ export function createTerminalView({
     tui.addChild(input);
     tui.setFocus(input);
 
+    // 输入框提示与模式徽标只在快照/模式变化时改，避免每个 delta 都重设组件。
+    function syncPrompt() {
+        const snapshot = state.snapshot();
+        const pending = snapshot.approvals.length;
+        const running = !["idle", "done"].includes(snapshot.phase);
+        const placeholder = hintFor(sendMode, pending, running);
+        if (placeholder !== lastPlaceholder) { input.placeholder = placeholder; lastPlaceholder = placeholder; }
+        input.prompt = running ? modeMark(sendMode) : idleMark;
+    }
+
     input.onSubmit = (value) => { input.setValue(""); onLine(value); };
     tui.addInputListener((data) => {
+        // Tab 只在运行中切换「排队 / 插话」，空闲时不吞键。
+        if (matchesKey(data, "tab")) {
+            const snapshot = state.snapshot();
+            if (["idle", "done"].includes(snapshot.phase)) return undefined;
+            sendMode = toggleSendMode(sendMode);
+            syncPrompt();
+            onTab?.(sendMode);
+            tui.requestRender();
+            return { consume: true };
+        }
         if (matchesKey(data, "ctrl+o")) {
             const pending = state.snapshot().approvals;
             if (pending.length) {
@@ -244,6 +284,7 @@ export function createTerminalView({
         if (snapshot.phase === "done" && endedAt === null) endedAt = Date.now();
         if (snapshot.phase === "idle") { startedAt = null; endedAt = null; }
         syncTranscript();
+        syncPrompt();
         approvals.invalidate();
         status.invalidate();
         shortcuts.invalidate();
@@ -255,6 +296,8 @@ export function createTerminalView({
         onEvent(event) {
             if (event.type === "agent_start") {
                 startedAt = Date.now(); endedAt = null; frame = 0; expandedApproval = null;
+                // 每次新任务回到默认的「排队」，避免上一轮的模式悄悄延续。
+                sendMode = "follow_up";
                 entries.length = 0; transcript.clear(); tailSignature = null; tail.invalidate();
             }
             state.update(event);
@@ -262,10 +305,13 @@ export function createTerminalView({
             refresh();
         },
         notice(text) { state.notice(text); refresh(); },
+        // /context、/usage 这类多行报告进入条目流，随历史一起滚动。
+        report(title, lines) { state.report(title, lines); refresh(); },
         start() { refresh(); tui.start(); },
         stop() { stopSpinner(); tui.stop(); },
         // 无真实终端也能对输入保持、布局和宽度做定向测试。
         tui, input, state, theme: resolvedTheme,
+        get sendMode() { return sendMode; },
     };
 }
 

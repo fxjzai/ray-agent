@@ -1,4 +1,4 @@
-// 状态栏：把会话投影压成「阶段胶囊 + 计时 + 已收字符」的一行。
+// 状态栏：把会话投影压成「阶段胶囊 + 计时 + Token 账本 + 已收字符」的一行。
 // 这里只做渲染；计时与帧号由界面层提供，保证同组事件能投影出同一结果。
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
@@ -29,9 +29,20 @@ export function formatElapsed(ms) {
 }
 
 export function formatCount(count) {
-    if (count < 1000) return String(count);
+    if (count < 1000) return count == null ? "?" : String(count);
     if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
     return `${Math.round(count / 1000)}k`;
+}
+
+// Token 账本：缺失记 unknown（状态栏用 ?），绝不把没返回的字段显示成 0。
+export function formatTokens(value) {
+    if (value === null || value === undefined) return "?";
+    return formatCount(value);
+}
+
+export function usageText(usage) {
+    if (!usage) return "";
+    return `in ${formatTokens(usage.inputTokens)} · cache ${formatTokens(usage.cachedTokens)} · out ${formatTokens(usage.outputTokens)}`;
 }
 
 // 按宽度优先级递减内容：先丢字符统计，再丢计时，绝不把标签截成半个词。
@@ -46,15 +57,16 @@ export function statusLine({ theme, snapshot, elapsedMs = 0, frame = 0, width = 
     const label = theme.pill(`${compact ? COMPACT_LABELS[phase] ?? spec.label : spec.label}${suffix}`);
 
     // 候选内容按优先级排列；从低优先级开始丢弃，直到能放下。
-    // 「阶段胶囊」永远完整；统计先丢，计时最后丢。
+    // 「阶段胶囊」永远完整；Token 账本排在计时和字符之前，窄屏先保缓存命中。
     const candidates = [];
+    const usage = snapshot?.usage;
+    if (usage) candidates.push({ kind: "usage", text: theme.dim(usageText(usage)) });
     if (elapsedMs > 0) candidates.push({ kind: "timer", text: theme.dim(formatElapsed(elapsedMs)) });
     if (snapshot?.characters > 0) candidates.push({ kind: "characters", text: theme.dim(`${formatCount(snapshot.characters)} 字符`) });
     if (snapshot?.queued > 0) candidates.push({ kind: "queued", text: theme.dim(`排队 ${snapshot.queued}`) });
     const separator = theme.muted("  ·  ");
     const compose = (items) => items.length ? [`${glyph} ${label}`, ...items.map((item) => item.text)].join(separator) : `${glyph} ${label}`;
-    // 丢弃顺序：queued → characters → timer。
-    const dropOrder = ["queued", "characters", "timer"];
+    const dropOrder = ["queued", "characters", "timer", "usage"];
     let items = [...candidates];
     let line = compose(items);
     for (const kind of dropOrder) {

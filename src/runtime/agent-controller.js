@@ -18,6 +18,9 @@ export function createAgentController(session) {
             case "follow_up": session.followUp(content); break;
             case "approve": session.approve(command); break;
             case "cancel": session.abort(); break;
+            // 只读透视：不改变会话状态，返回快照给入口渲染。
+            case "context": return { accepted: true, context: session.inspectContext() };
+            case "usage": return { accepted: true, usage: session.usageSummary() };
             case "exit": close(); break;
             default: throw new Error(`未知命令：${String(type)}`);
         }

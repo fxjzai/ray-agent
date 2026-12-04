@@ -9,7 +9,8 @@ import { createResponsesTurn } from "./runtime/responses-turn.js";
 import { createAgentSession } from "./runtime/session.js";
 import { createAgentController } from "./runtime/agent-controller.js";
 import { createPublicEvents } from "./ui/public-events.js";
-import { parseTerminalCommand } from "./ui/terminal-command.js";
+import { parseTerminalCommand, shortcutCommands, toggleSendMode } from "./ui/terminal-command.js";
+import { contextPanel, usagePanel } from "./ui/context-view.js";
 import { createJsonlOutput } from "./ui/jsonl.js";
 
 export async function main({ argv = process.argv.slice(2), client } = {}) {
@@ -35,18 +36,55 @@ export async function main({ argv = process.argv.slice(2), client } = {}) {
         runTurn: createResponsesTurn({ client: sdk, model: process.env.MODEL_NAME || "deepseek-v4-flash", workspaceRoot, tools: registry.definitions(), stream: true }),
     });
     const controller = createAgentController(session);
+    let sendMode = "follow_up";
     function diagnostic(text) {
         const safe = publicEvents.clean(text);
         if (jsonl) process.stderr.write(`${safe}\n`); else view.notice(safe);
     }
     function close() { controller.close(); rl?.close(); finishInput(); }
+    // /context、/usage 只在交互终端渲染成面板；JSONL 的 stdout 仍然只写事件。
+    function dispatch(command) {
+        const result = controller.dispatch(command);
+        if (!jsonl && result?.context) { const panel = contextPanel(result.context); view.report(panel.title, panel.lines); }
+        if (!jsonl && result?.usage) { const panel = usagePanel(result.usage); view.report(panel.title, panel.lines); }
+        return result;
+    }
+    // 快捷展开：y/n 映射队首审批、n! 批量拒绝、运行中免斜杠入队。
+    // 显式斜杠命令原样优先；JSONL 永远按结构化命令原样处理，不做任何映射。
+    function expand(value) {
+        if (jsonl || value.trim().startsWith("/")) return [value];
+        const snapshot = view.state.snapshot();
+        return shortcutCommands(value, {
+            pending: snapshot.approvals,
+            running: !["idle", "done"].includes(snapshot.phase),
+            mode: sendMode,
+        });
+    }
     function line(value) {
         try {
-            const command = jsonl ? (value.trim() ? JSON.parse(value) : undefined) : parseTerminalCommand(value);
+            for (const raw of expand(value)) {
+                const command = jsonl ? (raw.trim() ? JSON.parse(raw) : undefined) : parseTerminalCommand(raw);
+                if (!command) continue;
+                dispatch(command);
+                if (controller.closed) { close(); return; }
+            }
+        } catch (error) { diagnostic(error.message); }
+    }
+    function jsonlLine(raw) {
+        try {
+            const command = raw.trim() ? JSON.parse(raw) : undefined;
             if (!command) return;
-            controller.dispatch(command);
+            const result = controller.dispatch(command);
+            // 结构化调用可以把只读快照取回 stderr，不污染事件流。
+            if (result?.context) process.stderr.write(`${JSON.stringify({ type: "context_snapshot", ...result.context })}\n`);
+            if (result?.usage) process.stderr.write(`${JSON.stringify({ type: "usage_snapshot", ...result.usage })}\n`);
             if (controller.closed) close();
         } catch (error) { diagnostic(error.message); }
+    }
+    function onTab() {
+        if (jsonl) return;
+        sendMode = toggleSendMode(sendMode);
+        diagnostic(`发送模式：${sendMode === "steer" ? "插话（下一条立即纠偏）" : "排队（下一条做完再说）"}`);
     }
     function interrupt(kind) { if (kind === "exit" || !session.running) close(); else session.abort(); }
     const onSignal = () => close();
@@ -55,12 +93,12 @@ export async function main({ argv = process.argv.slice(2), client } = {}) {
     try {
         if (jsonl) {
             rl = readline.createInterface({ input: process.stdin, terminal: false });
-            rl.on("line", line);
+            rl.on("line", jsonlLine);
             rl.once("close", () => { controller.close(); finishInput(); });
         } else {
             const { createTerminalView } = await import("./ui/tui.js");
             view = createTerminalView({
-                onLine: line, onInterrupt: interrupt,
+                onLine: line, onInterrupt: interrupt, onTab,
                 model: process.env.MODEL_NAME || "deepseek-v4-flash",
                 workspace: publicEvents.clean(workspaceRoot),
             });

@@ -126,7 +126,7 @@ export function welcomeLines({ theme, model, workspace, width, commands = [] }) 
 
 // 底部快捷键提示栏：按可用宽度逐条试放，放不下的就不显示，保证永远是单行。
 export function shortcutHint(theme, width = 80) {
-    const pairs = [["/approve", "审批"], ["/steer", "插话"], ["Ctrl+C", "取消"], ["Ctrl+D", "退出"]];
+    const pairs = [["y/n", "审批"], ["Tab", "排队/插话"], ["/context", "请求"], ["Ctrl+C", "取消"], ["Ctrl+D", "退出"]];
     const separator = theme.muted("  ·  ");
     const rendered = [];
     for (const [key, label] of pairs) {
