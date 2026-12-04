@@ -59,8 +59,11 @@ export async function main({ argv = process.argv.slice(2), client } = {}) {
             rl.once("close", () => { controller.close(); finishInput(); });
         } else {
             const { createTerminalView } = await import("./ui/tui.js");
-            view = createTerminalView({ onLine: line, onInterrupt: interrupt });
-            view.notice(`工作区：${publicEvents.clean(workspaceRoot)}\n模型流式回答；Ctrl+C 取消，Ctrl+D 退出。审批始终显式决定。`);
+            view = createTerminalView({
+                onLine: line, onInterrupt: interrupt,
+                model: process.env.MODEL_NAME || "deepseek-v4-flash",
+                workspace: publicEvents.clean(workspaceRoot),
+            });
             view.start();
         }
         await inputDone;

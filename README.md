@@ -12,6 +12,8 @@
 
 第七篇（lesson-06）从第六篇提交 `d87a34b` 继续，见 [流式事件、结构化控制与简单终端](docs/lesson-06/README.md)。Node.js ≥22.19.0，运行 `npm run start:06 -- workspace/demo-project`；程序对接用 `node src/streaming.js --jsonl workspace/demo-project`。新入口使用 Pi TUI 0.85.1，模型仍为 DeepSeek，Agent 循环仍为本仓库实现。固定演示 `npm run demo:06` 不联网；`npm run demo:06 -- --live` 使用真实模型。对应 `lesson-06-streaming`。
 
+番外篇（lesson-06-extra）从第七篇提交 `9528f27` 继续，见 [给 Agent 终端换张脸](docs/lesson-06-extra/README.md)。只改 `src/ui/`，`src/runtime/` 零改动，`--jsonl` 出口无颜色码与装饰字符，支持 `NO_COLOR` 与 20/40/80 列降级。固定渲染存档 `npm run demo:06-extra` 不联网；`npm run demo:06-extra -- --live` 使用真实模型。对应 `lesson-06-extra`。
+
 ## 运行项目
 
 ```bash
@@ -41,6 +43,7 @@ npm start -- workspace/demo-project
 | `lesson-04-tool-runtime` | 工具注册、参数校验、串并行策略、Hook 与逐次审批 |
 | `lesson-05-interaction` | 双层循环：Steering、Follow-up、取消与审批分发 |
 | `lesson-06-streaming` | 流式事件、结构化 JSONL 控制与 Pi TUI 简单终端 |
+| `lesson-06-extra` | 番外：终端配色、渐变 Logo、内联 Diff 与状态胶囊 |
 
 第 4 课的逐步代码说明、测试结果与演示见 [lesson-04 教程](docs/lesson-04/README.md)。
 
