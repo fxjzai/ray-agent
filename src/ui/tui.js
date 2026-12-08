@@ -15,6 +15,7 @@ import { toggleSendMode } from "./terminal-command.js";
 
 const SPINNER_INTERVAL_MS = 120;
 const GUTTER = 2;
+const HAS_ANSI = /\u001b\[[0-9;]*m/;
 
 // 内容随宽度变化的纯文本块：缓存内容与宽度，只有变化时才重新构造 Text。
 class Block {
@@ -79,6 +80,7 @@ export class EntryView {
         this.text = entry.text;
         this.title = entry.title;
         this.lines = entry.lines;
+        this.renderLines = entry.renderLines;
         this.status = entry.status;
         this.result = entry.result;
         this.durationMs = entry.durationMs;
@@ -92,10 +94,11 @@ export class EntryView {
     }
     update(entry) {
         if (entry.text !== this.text || entry.status !== this.status || entry.result !== this.result || entry.durationMs !== this.durationMs
-            || entry.title !== this.title || entry.lines !== this.lines) {
+            || entry.title !== this.title || entry.lines !== this.lines || entry.renderLines !== this.renderLines) {
             this.text = entry.text;
             this.title = entry.title;
             this.lines = entry.lines;
+            this.renderLines = entry.renderLines;
             this.status = entry.status;
             this.result = entry.result;
             this.durationMs = entry.durationMs;
@@ -119,10 +122,16 @@ export class EntryView {
                 type: this.status === "skipped" ? "tool_skipped" : "tool_end",
             }, width - GUTTER), GUTTER, 0);
         }
-        // /context、/usage 这类透视报告：标题一行 + 逐行正文，按当前宽度截断。
+        // /context、/usage 这类透视报告：支持按当前列宽动态排版的彩色面板（如 10×10 网格）与纯文本灰阶面板。
         if (this.kind === "panel") {
             const title = `${theme.bold(theme.accent(this.title ?? "报告"))}`;
-            const body = (this.lines ?? []).map((line) => theme.dim(truncateToWidth(`  ${line}`, width - GUTTER, "…")));
+            const rawLines = typeof this.renderLines === "function"
+                ? this.renderLines(Math.max(16, width - GUTTER - 2), theme)
+                : (this.lines ?? []);
+            const body = rawLines.map((line) => {
+                const truncated = truncateToWidth(`  ${line}`, width - GUTTER, "…");
+                return HAS_ANSI.test(line) ? truncated : theme.dim(truncated);
+            });
             return new Text([title, ...body].join("\n"), GUTTER, 0);
         }
         return new Text(theme.dim(`· ${this.text}`), GUTTER, 0);
@@ -137,6 +146,7 @@ export function createTerminalView({
     onLine, onInterrupt, onTab, terminal = new ProcessTerminal(),
     model = process.env.MODEL_NAME || "deepseek-v4-flash",
     workspace = process.cwd(),
+    thread = null,
     env = process.env,
     theme = createTheme({ env }),
     spinner = { intervalMs: SPINNER_INTERVAL_MS },
@@ -145,7 +155,10 @@ export function createTerminalView({
     const resolvedTheme = terminal.isTTY === false ? createTheme({ env, level: 0 }) : theme;
     const tui = new TuiMainScreen(terminal);
     const state = createViewState();
-    const welcome = new Block((width) => welcomeLines({ theme: resolvedTheme, model, workspace: displayWorkspace(workspace), width }).join("\n"));
+    let threadLabel = thread;
+    const welcome = new Block((width) => welcomeLines({
+        theme: resolvedTheme, model, workspace: displayWorkspace(workspace), thread: threadLabel, width,
+    }).join("\n"));
     const transcript = new Container();
     const approvals = new Block((width) => {
         const snapshot = state.snapshot();
@@ -179,7 +192,7 @@ export function createTerminalView({
     const modeMark = (mode) => `${promptMark}${(resolvedTheme.signal ?? resolvedTheme.accent)(mode === "steer" ? "[插话 ⇥切排队] " : "[排队 ⇥切插话] ")}`;
     const hintFor = (mode, pending, running) => pending
         ? "y 批准 · n 拒绝 · n! 全部拒绝 · Ctrl+O JSON"
-        : running ? `无斜杠发送：${mode === "steer" ? "插话" : "排队"}中 · Tab 切换` : "任务，或 /steer /follow /approve /context /usage /cancel /exit";
+        : running ? `无斜杠发送：${mode === "steer" ? "插话" : "排队"}中 · Tab 切换` : "任务，或 /threads /resume /context /usage /cancel /exit";
     const input = new Input({ prompt: promptMark, placeholder: hintFor("follow_up", 0, false), placeholderStyle: resolvedTheme.muted });
     const entries = [];
     let frame = 0;
@@ -263,8 +276,8 @@ export function createTerminalView({
     // 历史区按条目顺序对齐：用户输入、助手回答、工具徽章都在这里；
 // 通知单独放在末尾块，不参与条目流的顺序。
     function syncTranscript() {
-        const snapshot = state.snapshot();
-        const visible = snapshot.entries.filter((entry) => entry.kind !== "notice");
+        const rawEntries = state.rawEntries ? state.rawEntries() : state.snapshot().entries;
+        const visible = rawEntries.filter((entry) => entry.kind !== "notice");
         while (entries.length > visible.length) transcript.removeChild(entries.pop());
         visible.forEach((entry, index) => {
             const view = entries[index];
@@ -274,7 +287,7 @@ export function createTerminalView({
             transcript.addChild(created);
         });
         // 末尾块只在快照内容变化时重建，避免每帧重排历史。
-        const signature = JSON.stringify(snapshot.entries.filter((entry) => entry.kind === "notice").map((entry) => entry.text));
+        const signature = JSON.stringify(rawEntries.filter((entry) => entry.kind === "notice").map((entry) => entry.text));
         if (signature !== tailSignature) { tailSignature = signature; tail.invalidate(); }
     }
 
@@ -305,8 +318,9 @@ export function createTerminalView({
             refresh();
         },
         notice(text) { state.notice(text); refresh(); },
-        // /context、/usage 这类多行报告进入条目流，随历史一起滚动。
-        report(title, lines) { state.report(title, lines); refresh(); },
+        // /context、/usage、/threads、/resume 这类多行报告进入条目流，随历史一起滚动。
+        report(title, lines, renderLines) { state.report(title, lines, renderLines); refresh(); },
+        setThread(label) { threadLabel = label; welcome.invalidate(); tui.requestRender(); },
         start() { refresh(); tui.start(); },
         stop() { stopSpinner(); tui.stop(); },
         // 无真实终端也能对输入保持、布局和宽度做定向测试。

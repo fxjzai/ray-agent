@@ -91,11 +91,16 @@ export function createViewState() {
     return {
         update,
         notice(text) { entries.push({ kind: "notice", text }); },
-        // 多行报告（/context、/usage）：标题一行 + 正文若干行，随条目流一起滚动。
-        report(title, lines) { entries.push({ kind: "panel", title, lines: [...lines] }); },
+        // 多行报告（/context、/usage）：标题一行 + 正文若干行（可选携带按宽度动态重排函数 renderLines），随条目流一起滚动。
+        report(title, lines, renderLines = null) {
+            entries.push({ kind: "panel", title, lines: [...lines], ...(typeof renderLines === "function" ? { renderLines } : {}) });
+        },
+        rawEntries() { return entries; },
         snapshot() {
+            // structuredClone 不能克隆函数属性，导出快照时剥离 renderLines，保留纯数据条目。
+            const plainEntries = entries.map(({ renderLines: _omit, ...rest }) => rest);
             return structuredClone({
-                entries,
+                entries: plainEntries,
                 approvals: [...approvals.values()],
                 status: cancelling ? "正在取消，等待底层结束" : status,
                 queued,

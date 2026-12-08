@@ -1,16 +1,41 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { createApprovalBroker } from "./approval-broker.js";
-import { createRecord, projectRecords, scanLocalFields } from "./context.js";
+import { compactRecords, offloadLargeToolResults } from "./compaction.js";
+import {
+    DEFAULT_CONTEXT_WINDOW, DEFAULT_RESERVE_RATIO, createRecord,
+    estimateContextCategories, projectRecords, scanLocalFields, sortTools,
+} from "./context.js";
+import { createThreadId, validateThreadId } from "./thread-store.js";
 import { sumUsage } from "./usage.js";
 
-// 第四层边界：会话只持有结构化记录（信封 + Provider Items），
-// 真正发给模型的请求由 runTurn 用 assembleRequest 从记录投影。
-// runId、turn、recordId、createdAt 等本地元数据永远不进入 Items。
+// 第四层边界：会话持有持久 threadId 与结构化记录，
+// 在四个明确提交点 await ThreadStore 落盘，并协调大结果外置、调用对安全压缩与 10×10 上下文预算透视。
 
-export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxTurns = 8 }) {
+export function createAgentSession({
+    runTurn,
+    executor,
+    onEvent = () => {},
+    maxTurns = 8,
+    store = null,
+    threadId = createThreadId(),
+    initialRecords = [],
+    model = null,
+    contextWindow = DEFAULT_CONTEXT_WINDOW,
+    reserveRatio = DEFAULT_RESERVE_RATIO,
+    autoCompact = true,
+    keepRecentUnits = 2,
+    maxInlineToolChars = 8_000,
+    artifactDir = store?.directory ? path.join(store.directory, "artifacts") : null,
+    getMetaCounts = null,
+}) {
     if (!Number.isInteger(maxTurns) || maxTurns < 1) throw new Error("maxTurns 必须是正整数");
     if (typeof runTurn !== "function") throw new Error("会话必须提供 runTurn");
-    const records = [];
+    validateThreadId(threadId);
+    if (!Array.isArray(initialRecords)) throw new Error("initialRecords 必须是数组");
+
+    let currentThreadId = threadId;
+    const records = structuredClone(initialRecords);
     let controller;
     let running = false;
     let finishing = false;
@@ -23,27 +48,70 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
     let prefixes = [];
     let journal = [];
     let lastRequest = null;
+    let lastUsage = null;
+    let lastResponseItems = 0;
     const approvals = createApprovalBroker({ onEvent: (event) => emit(event.type, event) });
 
     function emit(type, data = {}) {
         try {
-            const result = onEvent(structuredClone({ ...data, type, runId, turn, sequence: ++sequence }));
+            const result = onEvent(structuredClone({ ...data, type, threadId: currentThreadId, runId, turn, sequence: ++sequence }));
             Promise.resolve(result).catch(() => {});
-        } catch { /* 观察者隔离；不等待异步订阅者 */ }
+        } catch { /* 观察者隔离；不等待异步订阅者，可靠落盘必须走主链路 await store */ }
     }
-    function addUser(content, kind) {
-        records.push(createRecord({ kind: "user", origin: kind, turn, runId, items: [{ role: "user", content }] }));
+
+    async function commitRecord(record) {
+        if (store) await store.appendRecord(currentThreadId, record);
+        records.push(record);
+        return record;
+    }
+
+    async function applyCompaction({ keep = keepRecentUnits, trigger = "manual" } = {}) {
+        const compacted = compactRecords(records, {
+            keepRecentUnits: keep,
+            runId: runId || "compaction",
+            threadId: currentThreadId,
+        });
+        if (!compacted.compacted) return { ...compacted, trigger };
+        if (store?.appendCompaction) {
+            await store.appendCompaction(currentThreadId, {
+                checkpoint: compacted.checkpoint,
+                archivedRecordIds: compacted.archivedRecordIds,
+            });
+        }
+        records.length = 0;
+        records.push(...compacted.records);
+        emit("context_compacted", {
+            trigger,
+            archivedCount: compacted.archivedCount,
+            checkpointId: compacted.checkpoint.recordId,
+            tokensBefore: compacted.tokensBefore,
+            tokensAfter: compacted.tokensAfter,
+        });
+        return { ...compacted, trigger };
+    }
+
+    async function maybeAutoCompact() {
+        if (!autoCompact) return null;
+        const snapshot = computeBudgetSnapshot();
+        const threshold = Math.max(200, snapshot.contextWindow - snapshot.reserveTokens);
+        if (snapshot.usedTokens < threshold) return null;
+        return applyCompaction({ keep: keepRecentUnits, trigger: "auto" });
+    }
+
+    async function addUser(content, kind) {
+        const record = createRecord({ kind: "user", origin: kind, turn, runId, items: [{ role: "user", content }] });
+        await commitRecord(record);
         emit("message", { kind, content });
     }
+
     function enqueue(queue, content, kind) {
         if (!running || finishing || controller.signal.aborted) throw new Error("会话未运行或正在收尾");
         if (typeof content !== "string" || !content.trim()) throw new Error("消息不能为空");
         queue.push(content);
-        // 先保存 Steering，再撤销审批；界面完全不订阅也能正确跳过调用。
         if (kind === "steer") approvals.invalidate("用户已插话，请重新判断");
         emit("queued", { kind, content });
     }
-    // 历史 getter 保留旧语义：扁平 Provider Items，不是记录信封。
+
     const items = () => records.flatMap((record) => structuredClone(record.items));
 
     async function prompt(content) {
@@ -57,21 +125,24 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
         turn = 0;
         usages = [];
         lastRequest = null;
+        lastUsage = null;
+        lastResponseItems = 0;
         const { signal } = controller;
         let status = "completed";
         let turns = 0;
         let error;
         let text = "";
         emit("agent_start");
-        addUser(content, "prompt");
         try {
-            // 外层：当前任务结束后，才取一条 Follow-up。
+            // 提交点 1：用户消息进入历史。
+            await addUser(content, "prompt");
             outer: while (true) {
-                // 内层：工具结果或 Steering 让当前任务继续。
                 while (true) {
                     signal.throwIfAborted();
                     if (turns >= maxTurns) { status = "max_turns"; break outer; }
-                    for (const pending of steering.splice(0)) addUser(pending, "steer");
+                    for (const pending of steering.splice(0)) await addUser(pending, "steer");
+                    // 若活跃上下文逼近压缩水位线，在发请求前按原子调用对折叠早期历史。
+                    await maybeAutoCompact();
                     turn = ++turns;
                     emit("turn_start");
                     let turnStatus = "completed";
@@ -81,28 +152,32 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
                         let streamed = false;
                         const response = await runTurn({
                             records: structuredClone(records), signal,
-                            // 请求一发出就记账：即使网络失败，稳定前缀也确实组装过。
                             onRequest(summary) { noteRequest(summary); },
                             onEvent(event) {
                                 streamed = true;
                                 emit(event.type, { ...event, messageId: `${runId}:${turn}:${event.messageId}` });
                             },
                         });
-                        // 取消期间收到但尚未采用的响应不加入历史，也不执行其调用。
                         signal.throwIfAborted();
-                        records.push(createRecord({ kind: "assistant", turn, runId, items: response.output }));
+                        // 提交点 2：完整模型响应先落盘，再启动工具执行。
+                        await commitRecord(createRecord({ kind: "assistant", turn, runId, items: response.output }));
+                        lastResponseItems = Array.isArray(response.output) ? response.output.length : 0;
                         calls = response.calls;
                         text = response.text;
                         noteUsage(response.usage);
                         if (text && !streamed) emit("answer", { text });
-                        const results = await executor.executeToolCalls(calls, {
+                        const rawResults = await executor.executeToolCalls(calls, {
                             signal,
                             shouldSkip: () => steering.length > 0,
                             onToolEvent: (event) => emit(event.type, { ...event, callId: event.call_id }),
                         });
-                        // 先补齐本批全部 call_id，再接收下一条用户消息。
-                        // 没有工具调用时不写空记录，账本里不留噪声。
-                        if (results.length) records.push(createRecord({ kind: "tool", turn, runId, items: results }));
+                        // 超大工具结果先外置到受控 artifacts 目录，避免单次大读取直接灌满窗口。
+                        const results = await offloadLargeToolResults(rawResults, {
+                            artifactDir,
+                            maxInlineChars: maxInlineToolChars,
+                        });
+                        // 提交点 3：本批工具结果全部就绪后一次性落盘。
+                        if (results.length) await commitRecord(createRecord({ kind: "tool", turn, runId, items: results }));
                         signal.throwIfAborted();
                     } catch (cause) {
                         turnStatus = signal.aborted ? "cancelled" : "error";
@@ -111,13 +186,12 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
                         emit("turn_end", { turn: turns, status: turnStatus });
                     }
                     signal.throwIfAborted();
-                    // 观察者在 turn_end 入队的消息也需要检查。
                     if (calls.length > 0 || steering.length > 0) continue;
                     break;
                 }
                 if (!followUps.length) break;
                 if (turns >= maxTurns) { status = "max_turns"; break outer; }
-                addUser(followUps.shift(), "follow_up");
+                await addUser(followUps.shift(), "follow_up");
             }
         } catch (cause) {
             status = signal.aborted ? "cancelled" : "error";
@@ -128,13 +202,29 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
             const discarded = { steering: steering.length, followUps: followUps.length };
             steering = [];
             followUps = [];
+            // 提交点 4：记录本次 run_end 收尾状态。
+            if (store) {
+                try {
+                    await store.appendRunEnd(currentThreadId, {
+                        runId,
+                        status,
+                        turns,
+                        totals: sumUsage(usages),
+                        prefixKey: lastRequest?.prefixKey ?? null,
+                        ...(error ? { error } : {}),
+                    });
+                } catch (storeCause) {
+                    status = "error";
+                    const message = String(storeCause.message ?? storeCause);
+                    error = error && error !== message ? `${error}（收尾落盘失败：${message}）` : message;
+                }
+            }
             emit("agent_end", { status, turns, discarded, ...(error ? { error } : {}) });
             running = false;
         }
-        return { runId, status, turns, text, ...(error ? { error } : {}) };
+        return { threadId: currentThreadId, runId, status, turns, text, ...(error ? { error } : {}) };
     }
 
-    // 跨 prompt 跟踪整段会话的稳定前缀；请求序号按会话递增，单次运行轮次存于 turnInRun。
     function noteRequest(summary) {
         if (!summary) return;
         const prefixKey = summary.prefixKey ?? null;
@@ -148,12 +238,13 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
             changed: previous ? previous.prefixKey !== prefixKey : false,
         });
     }
+
     function noteUsage(usage) {
         if (!usage) return;
+        lastUsage = structuredClone(usage);
         usages.push(structuredClone(usage));
         const current = prefixes.at(-1);
         const prefixChanged = Boolean(current?.changed);
-        // journal 跨 prompt 累计，/usage 看整段会话；usage 事件的 totals 只算本次运行。
         journal.push({
             runId,
             turn,
@@ -169,11 +260,10 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
         });
     }
 
-    // 只读账本快照：/context、/usage 与外部诊断共用，不参与模型请求。
-    // usageSummary 默认看整段会话（跨 prompt 累计）；传入 scope="run" 只看最近一次运行。
     function usageSummary({ scope = "session" } = {}) {
         const rows = scope === "run" ? journal.filter((row) => row.runId === runId) : journal;
         return structuredClone({
+            threadId: currentThreadId,
             runId,
             scope,
             turns: rows.map((row, index) => ({ turn: index + 1, turnInRun: row.turn, runId: row.runId, ...row.usage })),
@@ -187,22 +277,100 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
             })),
         });
     }
-    function inspectContext() {
+
+    function computeBudgetSnapshot() {
         const projected = projectRecords(records);
+        const baseline = typeof runTurn.describeBaseline === "function" ? runTurn.describeBaseline() : null;
+        const baselineTools = baseline?.tools?.length ? sortTools(baseline.tools) : [];
+        const baselineInstructions = typeof baseline?.instructions === "string" ? baseline.instructions : "";
+        const instructionsChars = lastRequest?.instructionsChars ?? (baselineInstructions ? baselineInstructions.length : null);
+        const exactMatch = Boolean(lastRequest && typeof lastUsage?.inputTokens === "number" && projected.input.length === lastRequest.inputItems);
+        const postAnswerMatch = Boolean(
+            lastRequest
+            && typeof lastUsage?.inputTokens === "number"
+            && lastResponseItems > 0
+            && projected.input.length === lastRequest.inputItems + lastResponseItems,
+        );
+        const canCalibrate = exactMatch || postAnswerMatch;
+        const calibratedTotal = exactMatch
+            ? lastUsage.inputTokens
+            : postAnswerMatch
+                ? lastUsage.inputTokens + (typeof lastUsage.outputTokens === "number" ? lastUsage.outputTokens : 0)
+                : null;
+        const budget = estimateContextCategories({
+            instructions: baselineInstructions || (instructionsChars ? "x".repeat(instructionsChars) : ""),
+            tools: baselineTools,
+            input: projected.input,
+            actualInputTokens: calibratedTotal,
+            contextWindow,
+            reserveRatio,
+        });
+        return { projected, baseline, baselineTools, instructionsChars, canCalibrate, ...budget };
+    }
+
+    function inspectContext() {
+        const snap = computeBudgetSnapshot();
+        const toolNames = lastRequest?.toolNames ?? snap.baselineTools.map((tool) => tool.name);
+        const resolvedModel = model ?? snap.baseline?.model ?? null;
+        const extraCounts = typeof getMetaCounts === "function" ? (getMetaCounts() ?? {}) : {};
         return structuredClone({
+            threadId: currentThreadId,
             runId,
+            model: resolvedModel,
+            hasSentRequest: Boolean(lastRequest),
             prefixKey: lastRequest?.prefixKey ?? null,
             prefixHistory: prefixes.map((entry) => ({ ...entry })),
-            toolNames: lastRequest?.toolNames ?? [],
-            instructionsChars: lastRequest?.instructionsChars ?? null,
-            inputItems: lastRequest?.inputItems ?? projected.input.length,
-            itemTypes: lastRequest?.itemTypes ?? countTypes(projected.input),
+            toolNames,
+            instructionsChars: snap.instructionsChars,
+            inputItems: lastRequest?.inputItems ?? snap.projected.input.length,
+            itemTypes: lastRequest?.itemTypes ?? countTypes(snap.projected.input),
             records: records.map(({ recordId, createdAt, kind, origin, turn: recordTurn, runId: recordRun, items: recordItems }) => ({
                 recordId, createdAt, kind, ...(origin ? { origin } : {}), turn: recordTurn, runId: recordRun, items: recordItems.length,
             })),
-            // 投影后仍留在 Item 顶层的本地字段：正常应为 0，命令直接展示。
-            localFields: scanLocalFields(projected.input),
+            localFields: scanLocalFields(snap.projected.input),
+            lastUsage,
+            budget: {
+                contextWindow: snap.contextWindow,
+                reserveRatio: snap.reserveRatio,
+                reserveTokens: snap.reserveTokens,
+                usedTokens: snap.usedTokens,
+                freeTokens: snap.freeTokens,
+                estimatedTotal: snap.estimatedTotal,
+                calibrated: snap.calibrated,
+                cachedTokens: snap.canCalibrate ? (lastUsage?.cachedTokens ?? null) : null,
+                categories: snap.categories,
+                counts: {
+                    tools: toolNames.length,
+                    skills: extraCounts.skills ?? 0,
+                    memoryEntries: extraCounts.memoryEntries ?? 0,
+                    records: records.length,
+                    inputItems: snap.projected.input.length,
+                },
+            },
         });
+    }
+
+    async function compact({ keepRecentUnits: customKeep } = {}) {
+        if (running) throw new Error("运行中不能手动执行压缩");
+        return applyCompaction({ keep: customKeep ?? keepRecentUnits, trigger: "manual" });
+    }
+
+    function replaceThread({ threadId: nextThreadId, records: nextRecords = [] } = {}) {
+        if (running) throw new Error("运行中不能切换会话");
+        validateThreadId(nextThreadId);
+        if (!Array.isArray(nextRecords)) throw new Error("records 必须是数组");
+        currentThreadId = nextThreadId;
+        records.length = 0;
+        records.push(...structuredClone(nextRecords));
+        runId = undefined;
+        turn = 0;
+        sequence = 0;
+        usages = [];
+        prefixes = [];
+        journal = [];
+        lastRequest = null;
+        lastUsage = null;
+        lastResponseItems = 0;
     }
 
     return {
@@ -223,10 +391,14 @@ export function createAgentSession({ runTurn, executor, onEvent = () => {}, maxT
             }
         },
         get running() { return running; },
+        get threadId() { return currentThreadId; },
         get runId() { return runId; },
         get history() { return items(); },
+        get records() { return structuredClone(records); },
         inspectContext,
         usageSummary,
+        compact,
+        replaceThread,
     };
 }
 

@@ -12,7 +12,9 @@
     "demo:06": "node scripts/demo-lesson-06.js",
     "demo:06-extra": "node scripts/demo-lesson-06-extra.js",
     "start:07": "node src/streaming.js",
-    "demo:07": "node scripts/demo-lesson-07.js"
+    "demo:07": "node scripts/demo-lesson-07.js",
+    "start:08": "node src/streaming.js",
+    "demo:08": "node scripts/demo-lesson-08.js"
   },
   "dependencies": {
     "@earendil-works/pi-tui": "0.85.1",

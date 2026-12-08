@@ -7,12 +7,17 @@ import { createHash, randomUUID } from "node:crypto";
 const PREFIX_DOMAIN = "ray-agent/prefix/v1";
 const PREFIX_LENGTH = 12;
 const RECORD_KINDS = new Set(["user", "assistant", "tool"]);
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const DEFAULT_RESERVE_RATIO = 0.08;
+const CJK_CHAR = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/g;
+const SKILLS_BLOCK_RE = /<available_skills>[\s\S]*?<\/available_skills>/g;
+const MEMORY_BLOCK_RE = /<memory_reference>[\s\S]*?<\/memory_reference>/g;
 
 // 这些是本地/界面字段。投影时从 Item 顶层剔除，属于防御性清理；
 // 真正的隔离靠信封：元数据本来就不在 items 里面。
 const LOCAL_FIELDS = [
-    "recordId", "createdAt", "kind", "origin", "turn", "runId", "sequence", "approvalId",
-    "durationMs", "messageId", "callId", "prefixKey", "usage", "totals", "queued",
+    "recordId", "createdAt", "kind", "origin", "turn", "runId", "threadId", "seq", "schemaVersion",
+    "sequence", "approvalId", "durationMs", "messageId", "callId", "prefixKey", "usage", "totals", "queued",
 ];
 
 export function createRecord({ kind, origin, turn, runId, items, recordId = `r-${randomUUID()}`, createdAt = new Date().toISOString() }) {
@@ -34,7 +39,6 @@ export function createRecord({ kind, origin, turn, runId, items, recordId = `r-$
 }
 
 // 稳定前缀的规范化 JSON：对象键排序、数组保序。
-// 同一组 instructions/tools 无论属性书写顺序如何，指纹都一样。
 export function canonicalJson(value) {
     if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
     if (value && typeof value === "object") {
@@ -114,8 +118,108 @@ export function scanLocalFields(items = []) {
     return found;
 }
 
+// 轻量无依赖 Token 估算：按中日韩宽字符与 ASCII/代码字符分别计权；
+// 一旦收到供应商真实 usage.inputTokens，账本会按真实总数对各类别做比例校准。
+export function estimateTokens(value) {
+    if (value === null || value === undefined) return 0;
+    const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+    if (!text) return 0;
+    const cjkCount = (text.match(CJK_CHAR) ?? []).length;
+    const otherCount = Math.max(0, text.length - cjkCount);
+    return Math.max(1, Math.ceil(cjkCount * 0.62 + otherCount * 0.28));
+}
+
+// 从 instructions 与 input 中精确拆分五类上下文占用：
+// 系统指令 / 基础工具 / Skills（目录摘要 + load_skill/read_skill_resource 输出）/ 长期记忆快照 / 对话消息。
+export function estimateContextCategories({
+    instructions = "",
+    tools = [],
+    input = [],
+    skillsTokens = null,
+    memoryTokens = null,
+    actualInputTokens = null,
+    contextWindow = DEFAULT_CONTEXT_WINDOW,
+    reserveRatio = DEFAULT_RESERVE_RATIO,
+} = {}) {
+    const windowTokens = Number.isInteger(contextWindow) && contextWindow > 0 ? contextWindow : DEFAULT_CONTEXT_WINDOW;
+    const ratio = typeof reserveRatio === "number" && reserveRatio >= 0 && reserveRatio < 0.5 ? reserveRatio : DEFAULT_RESERVE_RATIO;
+
+    const skillsBlocks = instructions.match(SKILLS_BLOCK_RE) ?? [];
+    const memoryBlocks = instructions.match(MEMORY_BLOCK_RE) ?? [];
+    const baseInstructions = instructions
+        .replace(SKILLS_BLOCK_RE, "")
+        .replace(MEMORY_BLOCK_RE, "")
+        .trim();
+
+    // 扫描 input 中由 load_skill / read_skill_resource 产生的按需技能正文与调用。
+    const skillCallIds = new Set();
+    const skillInputItems = [];
+    const messageInputItems = [];
+    for (const item of Array.isArray(input) ? input : []) {
+        if (item?.type === "function_call" && (item.name === "load_skill" || item.name === "read_skill_resource")) {
+            if (item.call_id) skillCallIds.add(item.call_id);
+            skillInputItems.push(item);
+        } else if (item?.type === "function_call_output" && skillCallIds.has(item.call_id)) {
+            skillInputItems.push(item);
+        } else {
+            messageInputItems.push(item);
+        }
+    }
+
+    const inferredSkills = (skillsBlocks.length ? estimateTokens(skillsBlocks.join("\n")) : 0)
+        + (skillInputItems.length ? estimateTokens(skillInputItems) : 0);
+    const inferredMemory = memoryBlocks.length ? estimateTokens(memoryBlocks.join("\n")) : 0;
+
+    const raw = {
+        systemPrompt: baseInstructions ? estimateTokens(baseInstructions) : 0,
+        systemTools: Array.isArray(tools) && tools.length ? estimateTokens(tools) : 0,
+        skills: typeof skillsTokens === "number" ? Math.max(0, Math.round(skillsTokens)) : inferredSkills,
+        memory: typeof memoryTokens === "number" ? Math.max(0, Math.round(memoryTokens)) : inferredMemory,
+        messages: messageInputItems.length ? estimateTokens(messageInputItems) : 0,
+    };
+
+    const estimatedTotal = Object.values(raw).reduce((sum, item) => sum + item, 0);
+    const calibrated = typeof actualInputTokens === "number" && Number.isFinite(actualInputTokens) && actualInputTokens >= 0;
+    const categories = { ...raw };
+
+    if (calibrated) {
+        if (estimatedTotal === 0) {
+            categories.messages = actualInputTokens;
+        } else {
+            const scale = actualInputTokens / estimatedTotal;
+            let assigned = 0;
+            let largestKey = "systemPrompt";
+            for (const key of Object.keys(categories)) {
+                if (raw[key] > (raw[largestKey] ?? 0)) largestKey = key;
+                categories[key] = raw[key] > 0 ? Math.max(1, Math.round(raw[key] * scale)) : 0;
+                assigned += categories[key];
+            }
+            const diff = actualInputTokens - assigned;
+            if (diff !== 0) {
+                categories[largestKey] = Math.max(0, categories[largestKey] + diff);
+            }
+        }
+    }
+
+    const usedTokens = calibrated
+        ? actualInputTokens
+        : Object.values(categories).reduce((sum, item) => sum + item, 0);
+    const reserveTokens = Math.round(windowTokens * ratio);
+    const freeTokens = Math.max(0, windowTokens - usedTokens - reserveTokens);
+
+    return {
+        contextWindow: windowTokens,
+        reserveRatio: ratio,
+        reserveTokens,
+        usedTokens,
+        freeTokens,
+        estimatedTotal,
+        calibrated,
+        categories,
+    };
+}
+
 // 组请求：稳定前缀（instructions + 固定顺序 tools）和增量 input 分开计算。
-// extraItems 是给直接传裸 Items 的旧调用方留的兼容口，同样会剔除本地字段。
 export function assembleRequest({ instructions, tools = [], records = [], extraItems = [] } = {}) {
     if (typeof instructions !== "string" || !instructions.trim()) throw new Error("请求必须包含非空 instructions");
     const sortedTools = sortTools(tools);
@@ -124,6 +228,7 @@ export function assembleRequest({ instructions, tools = [], records = [], extraI
     const counter = { stripped: projected.stripped };
     const input = [...projected.input, ...extraItems.map((item) => projectItem(item, counter))];
     const prefixKey = prefixFingerprint({ instructions, tools: sortedTools });
+    const estimated = estimateContextCategories({ instructions, tools: sortedTools, input });
     const summary = {
         prefixKey,
         toolNames: sortedTools.map((tool) => tool.name),
@@ -133,6 +238,7 @@ export function assembleRequest({ instructions, tools = [], records = [], extraI
         records: { count: records.length, byKind: projected.byKind },
         strippedFields: counter.stripped,
         localFields: scanLocalFields(input).length,
+        rawCategories: estimated.categories,
     };
     return { instructions, tools: sortedTools, input, prefixKey, summary };
 }

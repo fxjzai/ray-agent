@@ -8,3 +8,6 @@ node_modules/
 
 # macOS 自动生成的目录信息文件。
 .DS_Store
+
+# 本地运行时的会话 JSONL 存储目录，不随仓库提交。
+.ray-agent/

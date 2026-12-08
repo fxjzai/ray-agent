@@ -109,13 +109,14 @@ function infoLine(theme, label, value, width) {
     return visibleWidth(line) > width ? truncateToWidth(line, width, "") : line;
 }
 
-export function welcomeLines({ theme, model, workspace, width, commands = [] }) {
+export function welcomeLines({ theme, model, workspace, thread, width, commands = [] }) {
     const rule = theme.dim("─".repeat(Math.max(0, Math.min(width, 72))));
     const lines = [rule, ""];
     lines.push(...logoLines(theme, width));
     lines.push("");
     lines.push(infoLine(theme, "模型", model, width));
     lines.push(infoLine(theme, "工作区", workspace, width));
+    if (thread) lines.push(infoLine(theme, "会话", thread, width));
     if (commands.length) lines.push(infoLine(theme, "命令", commands.join("  "), width));
     const keys = [[theme.bold(theme.text("Ctrl+C")), theme.muted("取消")], [theme.bold(theme.text("Ctrl+D")), theme.muted("退出")]]
         .map(([key, label]) => `${key} ${label}`).join(theme.muted("  ·  "));

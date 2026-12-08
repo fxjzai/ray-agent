@@ -1,5 +1,6 @@
 import "dotenv/config";
 import OpenAI from "openai";
+import { statSync } from "node:fs";
 import readline from "node:readline";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,49 +9,250 @@ import { createToolExecutor } from "./runtime/tool-executor.js";
 import { createResponsesTurn } from "./runtime/responses-turn.js";
 import { createAgentSession } from "./runtime/session.js";
 import { createAgentController } from "./runtime/agent-controller.js";
+import { createThreadStore, validateThreadId } from "./runtime/thread-store.js";
+import { discoverSkills, formatSkillsCatalog, registerSkillTools } from "./skills/skills.js";
+import { createMemoryStore, registerMemoryTools } from "./memory/memory-store.js";
+import { createThreadSearchIndex, registerThreadSearchTools } from "./memory/thread-search.js";
 import { createPublicEvents } from "./ui/public-events.js";
 import { parseTerminalCommand, shortcutCommands, toggleSendMode } from "./ui/terminal-command.js";
-import { contextPanel, usagePanel } from "./ui/context-view.js";
+import { compactPanel, contextPanel, memoryPanel, resumePanel, threadsPanel, usagePanel } from "./ui/context-view.js";
 import { createJsonlOutput } from "./ui/jsonl.js";
 
-export async function main({ argv = process.argv.slice(2), client } = {}) {
-    const jsonl = argv.includes("--jsonl") || !process.stdin.isTTY || !process.stdout.isTTY;
-    if (argv.some((arg) => arg.startsWith("--") && arg !== "--jsonl")) throw new Error("只支持 --jsonl");
-    const roots = argv.filter((arg) => !arg.startsWith("--"));
+function looksLikePathOrDirectory(token) {
+    if (token === "." || token === ".." || token.includes("/") || token.includes("\\")) return true;
+    try {
+        return statSync(token).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+export function parseCliArgs(argv = []) {
+    let jsonl = false;
+    let list = false;
+    let resume = false;
+    let threadId;
+    let storeDir;
+    let skillsDir;
+    let memoryFile;
+    const roots = [];
+
+    for (let index = 0; index < argv.length; index++) {
+        const arg = argv[index];
+        if (arg === "--jsonl") {
+            jsonl = true;
+        } else if (arg === "--list") {
+            list = true;
+        } else if (arg === "--resume") {
+            resume = true;
+            const next = argv[index + 1];
+            if (next && !next.startsWith("--") && !looksLikePathOrDirectory(next)) {
+                threadId = validateThreadId(next);
+                index += 1;
+            }
+        } else if (arg.startsWith("--resume=")) {
+            resume = true;
+            const value = arg.slice("--resume=".length);
+            if (!value) throw new Error("--resume= 需要提供 threadId");
+            threadId = validateThreadId(value);
+        } else if (arg === "--thread") {
+            const next = argv[++index];
+            if (!next || next.startsWith("--")) throw new Error("--thread 需要提供 threadId");
+            threadId = validateThreadId(next);
+        } else if (arg.startsWith("--thread=")) {
+            const value = arg.slice("--thread=".length);
+            if (!value) throw new Error("--thread= 需要提供 threadId");
+            threadId = validateThreadId(value);
+        } else if (arg === "--store-dir") {
+            const next = argv[++index];
+            if (!next || next.startsWith("--")) throw new Error("--store-dir 需要提供目录路径");
+            storeDir = next;
+        } else if (arg.startsWith("--store-dir=")) {
+            const value = arg.slice("--store-dir=".length);
+            if (!value) throw new Error("--store-dir= 需要提供目录路径");
+            storeDir = value;
+        } else if (arg === "--skills-dir") {
+            const next = argv[++index];
+            if (!next || next.startsWith("--")) throw new Error("--skills-dir 需要提供目录路径");
+            skillsDir = next;
+        } else if (arg.startsWith("--skills-dir=")) {
+            const value = arg.slice("--skills-dir=".length);
+            if (!value) throw new Error("--skills-dir= 需要提供目录路径");
+            skillsDir = value;
+        } else if (arg === "--memory-file") {
+            const next = argv[++index];
+            if (!next || next.startsWith("--")) throw new Error("--memory-file 需要提供文件路径");
+            memoryFile = next;
+        } else if (arg.startsWith("--memory-file=")) {
+            const value = arg.slice("--memory-file=".length);
+            if (!value) throw new Error("--memory-file= 需要提供文件路径");
+            memoryFile = value;
+        } else if (arg.startsWith("--")) {
+            throw new Error(`不支持的参数：${arg}（支持 --jsonl、--resume [id]、--thread <id>、--list、--store-dir <dir>、--skills-dir <dir>、--memory-file <file>）`);
+        } else {
+            roots.push(arg);
+        }
+    }
     if (roots.length > 1) throw new Error("只接受一个工作区路径");
-    const workspaceRoot = path.resolve(roots[0] || process.cwd());
+    return { jsonl, list, resume, threadId, storeDir, skillsDir, memoryFile, workspaceArg: roots[0] };
+}
+
+function formatThreadLabel(threadId, resumed, count) {
+    return resumed ? `${threadId}（已恢复 ${count} 条记录）` : threadId;
+}
+
+export async function main({
+    argv = process.argv.slice(2),
+    client,
+    storeDir: overrideStoreDir,
+    skillsDir: overrideSkillsDir,
+    memoryFile: overrideMemoryFile,
+} = {}) {
+    const parsed = parseCliArgs(argv);
+    const jsonl = parsed.jsonl || (!parsed.list && (!process.stdin.isTTY || !process.stdout.isTTY));
+    const workspaceRoot = path.resolve(parsed.workspaceArg || process.cwd());
+    const resolvedStoreDir = path.resolve(
+        overrideStoreDir || parsed.storeDir || process.env.RAY_AGENT_STORE_DIR || path.join(workspaceRoot, ".ray-agent", "threads"),
+    );
+    const resolvedMemoryFile = path.resolve(
+        overrideMemoryFile || parsed.memoryFile || process.env.RAY_AGENT_MEMORY_FILE || path.join(path.dirname(resolvedStoreDir), "MEMORY.md"),
+    );
+    const resolvedSkillsDir = path.resolve(
+        overrideSkillsDir || parsed.skillsDir || process.env.RAY_AGENT_SKILLS_DIR || path.join(workspaceRoot, "skills"),
+    );
+
+    const store = createThreadStore({ directory: resolvedStoreDir });
+
+    if (parsed.list) {
+        const threads = await store.listThreads();
+        if (parsed.jsonl) {
+            process.stdout.write(`${JSON.stringify({ type: "threads_list", directory: resolvedStoreDir, threads })}\n`);
+        } else {
+            const panel = threadsPanel(threads);
+            process.stdout.write(`${panel.title}\n${panel.lines.map((item) => `  ${item}`).join("\n")}\n`);
+        }
+        return;
+    }
+
     const baseURL = process.env.OPENAI_BASE_URL || "https://api.deepseek.com";
-    if (new URL(baseURL).origin !== "https://api.deepseek.com") throw new Error("本课使用 DeepSeek 官方入口");
+    if (new URL(baseURL).origin !== "https://api.deepseek.com") throw new Error("仅支持 DeepSeek 官方入口");
     const sdk = client ?? new OpenAI({ baseURL, timeout: 60_000, maxRetries: 0 });
+
+    const [opened, skills] = await Promise.all([
+        store.openThread({ threadId: parsed.threadId, resume: parsed.resume }),
+        discoverSkills(resolvedSkillsDir),
+    ]);
+    const memoryStore = createMemoryStore({ filePath: resolvedMemoryFile });
+    await memoryStore.refreshSnapshot();
+    const searchIndex = createThreadSearchIndex({ threadStore: store });
+
     let view;
     let rl;
     let finishInput;
     const inputDone = new Promise((resolve) => { finishInput = resolve; });
     const output = createJsonlOutput((line) => process.stdout.write(line));
-    const publicEvents = createPublicEvents({ secrets: [process.env.OPENAI_API_KEY, process.env.AMAP_API_KEY],
-        onEvent: (event) => jsonl ? output.onEvent(event) : view.onEvent(event),
+    const publicEvents = createPublicEvents({
+        secrets: [process.env.OPENAI_API_KEY, process.env.AMAP_API_KEY],
+        onEvent: (event) => (jsonl ? output.onEvent(event) : view.onEvent(event)),
     });
+
     const registry = createCodingToolRegistry();
+    registerSkillTools(registry, skills);
+    registerMemoryTools(registry, memoryStore, { getSource: () => session.threadId });
+    registerThreadSearchTools(registry, searchIndex, { getCurrentThreadId: () => session.threadId });
+
     const executor = createToolExecutor({ registry, workspaceRoot, beforeToolCall: (event) => session.requestApproval(event) });
-    const session = createAgentSession({ executor, onEvent: publicEvents.emit,
-        runTurn: createResponsesTurn({ client: sdk, model: process.env.MODEL_NAME || "deepseek-v4-flash", workspaceRoot, tools: registry.definitions(), stream: true }),
+    const modelName = process.env.MODEL_NAME || "deepseek-v4-flash";
+    const session = createAgentSession({
+        executor,
+        store,
+        model: modelName,
+        threadId: opened.threadId,
+        initialRecords: opened.records,
+        onEvent: publicEvents.emit,
+        getMetaCounts: () => ({
+            skills: skills.length,
+            memoryEntries: memoryStore.snapshotEntries().length,
+        }),
+        runTurn: createResponsesTurn({
+            client: sdk,
+            model: modelName,
+            workspaceRoot,
+            tools: registry.definitions(),
+            skillsCatalog: formatSkillsCatalog(skills),
+            memorySnapshot: () => memoryStore.currentSnapshotText(),
+            stream: true,
+        }),
     });
-    const controller = createAgentController(session);
+    const controller = createAgentController(session, { store, memoryStore });
     let sendMode = "follow_up";
     function diagnostic(text) {
         const safe = publicEvents.clean(text);
         if (jsonl) process.stderr.write(`${safe}\n`); else view.notice(safe);
     }
     function close() { controller.close(); rl?.close(); finishInput(); }
-    // /context、/usage 只在交互终端渲染成面板；JSONL 的 stdout 仍然只写事件。
+
+    function handleAsyncAction(action) {
+        action.then((resolved) => {
+            if (resolved?.threads) {
+                if (jsonl) {
+                    process.stderr.write(`${JSON.stringify({ type: "threads_snapshot", currentThreadId: resolved.currentThreadId, threads: resolved.threads })}\n`);
+                } else {
+                    const panel = threadsPanel(resolved.threads, resolved.currentThreadId);
+                    view.report(panel.title, panel.lines);
+                }
+            }
+            if (resolved?.resumed) {
+                const loaded = resolved.resumed;
+                if (jsonl) {
+                    process.stderr.write(`${JSON.stringify({
+                        type: "resume_snapshot",
+                        threadId: loaded.threadId,
+                        records: loaded.records.length,
+                        droppedTrailingBytes: loaded.droppedTrailingBytes,
+                        reconciledCalls: loaded.reconciledCalls.map((call) => ({ callId: call.call_id, name: call.name })),
+                    })}\n`);
+                } else {
+                    view.setThread(formatThreadLabel(loaded.threadId, true, loaded.records.length));
+                    const panel = resumePanel(loaded);
+                    view.report(panel.title, panel.lines);
+                }
+            }
+            if (resolved?.compacted) {
+                if (jsonl) {
+                    process.stderr.write(`${JSON.stringify({ type: "compact_snapshot", ...resolved.compacted })}\n`);
+                } else {
+                    const panel = compactPanel(resolved.compacted);
+                    view.report(panel.title, panel.lines);
+                }
+            }
+            if (resolved?.memory) {
+                if (jsonl) {
+                    process.stderr.write(`${JSON.stringify({ type: "memory_snapshot", ...resolved.memory })}\n`);
+                } else {
+                    const panel = memoryPanel(resolved.memory);
+                    view.report(panel.title, panel.lines);
+                }
+            }
+        }).catch((error) => diagnostic(error.message));
+    }
+
     function dispatch(command) {
         const result = controller.dispatch(command);
-        if (!jsonl && result?.context) { const panel = contextPanel(result.context); view.report(panel.title, panel.lines); }
+        if (!jsonl && result?.context) {
+            const detail = Boolean(result.detail);
+            const fallbackPanel = contextPanel(result.context, { theme: view.theme, width: 80, detail });
+            view.report(
+                fallbackPanel.title,
+                fallbackPanel.lines,
+                (innerWidth, activeTheme) => contextPanel(result.context, { theme: activeTheme, width: innerWidth, detail }).lines,
+            );
+        }
         if (!jsonl && result?.usage) { const panel = usagePanel(result.usage); view.report(panel.title, panel.lines); }
+        if (result?.action) handleAsyncAction(result.action);
         return result;
     }
-    // 快捷展开：y/n 映射队首审批、n! 批量拒绝、运行中免斜杠入队。
-    // 显式斜杠命令原样优先；JSONL 永远按结构化命令原样处理，不做任何映射。
+
     function expand(value) {
         if (jsonl || value.trim().startsWith("/")) return [value];
         const snapshot = view.state.snapshot();
@@ -75,9 +277,9 @@ export async function main({ argv = process.argv.slice(2), client } = {}) {
             const command = raw.trim() ? JSON.parse(raw) : undefined;
             if (!command) return;
             const result = controller.dispatch(command);
-            // 结构化调用可以把只读快照取回 stderr，不污染事件流。
-            if (result?.context) process.stderr.write(`${JSON.stringify({ type: "context_snapshot", ...result.context })}\n`);
+            if (result?.context) process.stderr.write(`${JSON.stringify({ type: "context_snapshot", detail: Boolean(result.detail), ...result.context })}\n`);
             if (result?.usage) process.stderr.write(`${JSON.stringify({ type: "usage_snapshot", ...result.usage })}\n`);
+            if (result?.action) handleAsyncAction(result.action);
             if (controller.closed) close();
         } catch (error) { diagnostic(error.message); }
     }
@@ -92,23 +294,40 @@ export async function main({ argv = process.argv.slice(2), client } = {}) {
     process.on("SIGINT", onSignal);
     try {
         if (jsonl) {
+            if (opened.resumed) {
+                publicEvents.emit({
+                    type: "thread_resumed",
+                    threadId: opened.threadId,
+                    records: opened.records.length,
+                    droppedTrailingBytes: opened.droppedTrailingBytes,
+                    reconciledCalls: opened.reconciledCalls.map((call) => ({ callId: call.call_id, name: call.name })),
+                });
+            }
             rl = readline.createInterface({ input: process.stdin, terminal: false });
             rl.on("line", jsonlLine);
             rl.once("close", () => { controller.close(); finishInput(); });
         } else {
             const { createTerminalView } = await import("./ui/tui.js");
             view = createTerminalView({
-                onLine: line, onInterrupt: interrupt, onTab,
-                model: process.env.MODEL_NAME || "deepseek-v4-flash",
+                onLine: line,
+                onInterrupt: interrupt,
+                onTab,
+                model: modelName,
                 workspace: publicEvents.clean(workspaceRoot),
+                thread: formatThreadLabel(opened.threadId, opened.resumed, opened.records.length),
             });
             view.start();
+            if (opened.resumed) {
+                const panel = resumePanel(opened);
+                view.report(panel.title, panel.lines);
+            }
         }
         await inputDone;
         await controller.wait();
     } finally {
         controller.close();
         await controller.wait();
+        searchIndex.close();
         view?.stop();
         process.off("SIGTERM", onSignal);
         process.off("SIGINT", onSignal);
